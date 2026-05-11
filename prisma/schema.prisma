@@ -1,0 +1,218 @@
+// MCA / SMB-loan lead generation data model.
+//
+// Three top-level objects:
+//   Application  — a prospect submitted the apply form (highest intent)
+//   Prospect     — a sourced lead, e.g. from UCC ingestion (cold outreach pool)
+//   UccFiling    — raw normalized UCC-1 record; one Prospect may aggregate many
+// Supporting:
+//   ConsentLog   — immutable TCPA/e-sign consent snapshot
+//   LeadEvent    — append-only audit trail per Application/Prospect
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ApplicationStatus {
+  NEW
+  PREQUALIFIED
+  CONTACTED
+  DOCS_REQUESTED
+  UNDERWRITING
+  APPROVED
+  FUNDED
+  DECLINED
+  DUPLICATE
+}
+
+enum ProductInterest {
+  MCA
+  TERM_LOAN
+  LINE_OF_CREDIT
+  EQUIPMENT
+  SBA
+  UNSURE
+}
+
+enum LeadSource {
+  ORGANIC
+  PAID_SEARCH
+  PAID_SOCIAL
+  REFERRAL
+  EMAIL
+  UCC_OUTREACH
+  AGED_LIST
+  PARTNER
+  DIRECT
+  OTHER
+}
+
+model Application {
+  id                String            @id @default(cuid())
+  status            ApplicationStatus @default(NEW)
+  source            LeadSource        @default(DIRECT)
+
+  // Business
+  legalName         String
+  dba               String?
+  ein               String?
+  industry          String
+  entityType        String?
+  yearsInBusiness   Decimal           @db.Decimal(4, 1)
+  monthlyRevenue    Int
+  state             String            @db.VarChar(2)
+  zip               String            @db.VarChar(10)
+  website           String?
+
+  // Owner / contact
+  firstName         String
+  lastName          String
+  ownerEmail        String
+  ownerPhone        String
+  ownerCreditBand   String?
+  ownershipPct      Int?
+
+  // Funding ask
+  product           ProductInterest   @default(UNSURE)
+  requestedAmount   Int
+  useOfFunds        String?
+
+  // Scoring
+  leadScore         Int               @default(0)
+  scoreTier         String?
+  declineReason     String?
+
+  // Marketing attribution
+  utmSource         String?
+  utmMedium         String?
+  utmCampaign       String?
+  utmTerm           String?
+  utmContent        String?
+  referrer          String?
+  landingPath       String?
+
+  // Linkage
+  prospectId        String?
+  prospect          Prospect?         @relation(fields: [prospectId], references: [id])
+  consents          ConsentLog[]
+  events            LeadEvent[]
+
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([status, createdAt])
+  @@index([ownerEmail])
+  @@index([ownerPhone])
+  @@index([state, industry])
+}
+
+// Prospect — a business sourced via outbound channels (UCC, public listings,
+// aged lists). May become an Application once they apply.
+model Prospect {
+  id                String         @id @default(cuid())
+  source            LeadSource     @default(UCC_OUTREACH)
+
+  legalName         String
+  dba               String?
+  addressLine1      String?
+  addressLine2      String?
+  city              String?
+  state             String?        @db.VarChar(2)
+  zip               String?        @db.VarChar(10)
+  phone             String?
+  email             String?
+  website           String?
+  industry          String?
+  naicsCode         String?
+
+  // UCC-derived intelligence
+  lastFundedAt      DateTime?      // most recent UCC filing date
+  lastSecuredParty  String?        // most recent funder (the competitor)
+  uccFilingCount    Int            @default(0)
+  stackedFunders    String[]       @default([])
+  estimatedRenewal  DateTime?      // lastFundedAt + 9 months
+  prospectScore     Int            @default(0)
+  doNotContact      Boolean        @default(false)
+
+  uccFilings        UccFiling[]
+  applications      Application[]
+  events            LeadEvent[]
+
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  @@unique([legalName, state])
+  @@index([estimatedRenewal])
+  @@index([state, industry])
+  @@index([lastSecuredParty])
+}
+
+// UccFiling — one row per ingested UCC-1 filing.
+model UccFiling {
+  id                String     @id @default(cuid())
+  filingNumber      String
+  filingState       String     @db.VarChar(2)
+  filingDate        DateTime
+  filingType        String?
+
+  debtorName        String
+  debtorDba         String?
+  debtorAddress     String?
+  debtorCity        String?
+  debtorState       String?    @db.VarChar(2)
+  debtorZip         String?    @db.VarChar(10)
+
+  securedParty      String
+  securedPartyAddr  String?
+  collateral        String?
+
+  rawSource         String?    // file/URL the row was ingested from
+  rawHash           String     // dedupe key
+  ingestedAt        DateTime   @default(now())
+
+  prospectId        String?
+  prospect          Prospect?  @relation(fields: [prospectId], references: [id])
+
+  @@unique([filingState, filingNumber])
+  @@unique([rawHash])
+  @@index([filingDate])
+  @@index([securedParty])
+  @@index([debtorState])
+}
+
+// ConsentLog — immutable TCPA / e-sign consent record. Never delete rows.
+model ConsentLog {
+  id              String       @id @default(cuid())
+  applicationId   String
+  application     Application  @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  consentType     String       // "tcpa_sms_voice" | "esign" | "credit_pull"
+  consentText     String       @db.Text
+  consentVersion  String
+  ipAddress       String?
+  userAgent       String?      @db.Text
+  capturedAt      DateTime     @default(now())
+
+  @@index([applicationId])
+  @@index([consentType, capturedAt])
+}
+
+// LeadEvent — append-only timeline for audit + reporting.
+model LeadEvent {
+  id              String       @id @default(cuid())
+  applicationId   String?
+  application     Application? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  prospectId      String?
+  prospect        Prospect?    @relation(fields: [prospectId], references: [id], onDelete: Cascade)
+
+  type            String       // e.g. "created", "scored", "webhook_sent", "status_changed"
+  payload         Json?
+  createdAt       DateTime     @default(now())
+
+  @@index([applicationId, createdAt])
+  @@index([prospectId, createdAt])
+}
